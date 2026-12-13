@@ -1,0 +1,9 @@
+name: sky-control
+channels:
+  - defaults
+dependencies:
+  - python=3.11
+  - tk=8.6
+  - pip
+  - pip:
+      - PyAutoGUI==0.9.54

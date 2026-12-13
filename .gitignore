@@ -1,0 +1,37 @@
+# Local maps, targets, reconstructions and features
+map/
+map_targets/
+targets.json
+*.ply
+*.h5
+*.db
+*.bin
+.hloc-cache/
+/modules/hloc/Hierarchical-Localization-master/
+*.onnx
+*.pth
+*.pt
+*.mat
+*.ckpt
+
+# Local development and runtime files
+tests/
+test/
+test_*.py
+*_test.py
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.conda/
+.venv/
+.env
+.env.*
+.vscode/
+.idea/
+/data/
+/logs/
+.sky-live.json
+*.log
+screenshots/
+runs/
+/modules/hloc/docs/records/

@@ -62,7 +62,7 @@ class HlocAdapter:
     def cancel_player_position(self, request_id):
         self.session.cancel_player_position(request_id)
 
-    def update(self, frame: Frame) -> Pose | None:
+    def update(self, frame: Frame, *, mouse_path_100ms=None) -> Pose | None:
         import cv2
         image = frame.image
         height, width = image.shape[:2]
@@ -71,7 +71,7 @@ class HlocAdapter:
             return None
         image = cv2.resize(image, (1280, 720), interpolation=cv2.INTER_AREA)
         estimate = self.session.update(image, self.localizer, timestamp=frame.timestamp,
-                                       capture_sequence=frame.sequence)
+                                       capture_sequence=frame.sequence, mouse_path_100ms=mouse_path_100ms)
         if estimate is None or estimate.player is None:
             return None
         player = estimate.player

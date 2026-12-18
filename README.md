@@ -36,6 +36,17 @@ map/yu_jing/
 
 运行 `start_observe.bat`，选择窗口和地图。没有参考缓存时，按提示选择原图目录，等待 HLoc 在地图旁生成 `.hloc-cache/`。F12 切换定位与检测显示，Ctrl+C 退出。也可用 `start_observe.bat --maps-dir "D:\maps"` 选择外部地图目录。
 
+## 性能测试
+
+双击 `start_benchmark.bat`，选择 3 单测 HLoc，选择 9 对比历史报告。测试只采集观测数据。窗口测试请保持游戏在前台，以便记录相对鼠标移动。报告保存在 `logs/performance/`，详见[九种测试模式、报告字段及跟踪优化开关](docx/performance.md)。
+
+双击框架和各模块的运行脚本会请求管理员权限。带参数运行沿用当前终端权限。离线复测和回归测试可在仓库根目录运行以下命令。
+
+```bat
+start_benchmark.bat --test 3 --video "D:\Videos\sky.mp4" --cloud "map\yu_jing\fused.ply" --duration 60
+conda run -n hloc-sky python -X utf8 -m unittest discover -s tests
+```
+
 ## 运行导航
 
 先用观测模式准备好参考缓存。`start_navigation.bat` 和 `start_live.bat` 默认使用 `map/yu_jing/fused.ply`，读取本地 `map_targets/yu_jing.json`。即使通过 `--cloud` 指定其他已准备的点云，当前版本仍从这个固定的 JSON 路径读取目标。

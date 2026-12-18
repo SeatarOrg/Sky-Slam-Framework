@@ -1,5 +1,7 @@
 """Capture once and keep HLoc and YOLO alive in separate environments."""
 import argparse
+from contextlib import ExitStack
+import math
 from datetime import datetime
 import hashlib
 import json
@@ -8,7 +10,6 @@ import os
 import queue
 import re
 import shutil
-import struct
 import subprocess
 import sys
 import threading
@@ -22,8 +23,7 @@ sys.path.insert(0, str(ROOT))
 CONFIG = ROOT / '.sky-live.json'
 LOG_DIR = ROOT / 'logs'
 DATA_DIR = ROOT / 'data'
-SIZE = 1280 * 720 * 3
-HEADER = struct.Struct('<Qd')
+from tools.live_frame import HEADER, SIZE
 DEFAULT_MAPS = ROOT / 'map'
 sys.path.insert(0, str(ROOT / 'modules' / 'capture'))
 sys.path.insert(0, str(ROOT / 'modules' / 'hloc'))
@@ -94,7 +94,7 @@ def prepare_data_directory():
             print(f'[data] 已迁移 {source.name} 到 {DATA_DIR}', flush=True)
 
 
-def main(session_log):
+def argument_parser():
     parser = argparse.ArgumentParser()
     parser.add_argument('--title', help='Exact window title')
     parser.add_argument('--select-window', action='store_true', help='Always show the window picker')
@@ -103,16 +103,28 @@ def main(session_log):
     parser.add_argument('--maps-dir', type=Path, default=DEFAULT_MAPS, help='Directory containing map folders')
     parser.add_argument('--gpu-device', default='auto', help='NVIDIA DirectML adapter index (default: first NVIDIA GPU)')
     parser.add_argument('--warmup', type=int, default=30)
-    parser.add_argument('--duration', type=float, default=0, help='Stop after this many seconds, for testing')
+    parser.add_argument('--duration', type=float, default=None, help='Stop after this many seconds, for testing')
     parser.add_argument('--navigate-first', action='store_true', help='F9 measures distance and horizontal turn rate in one orbit, F11 averages W,S,W,S speeds with distance checks, F10 navigates to the first yu_jing target')
-    args = parser.parse_args()
+    parser.add_argument('--yolo-fps', type=int, default=10, help='YOLO prediction rate limit')
+    return parser
+
+
+def main(args=None, *, observer=None):
+    parser = argument_parser()
+    if args is None:
+        args = parser.parse_args()
+    if args.yolo_fps <= 0:
+        parser.error('--yolo-fps must be positive')
+    workers = observer.workers if observer is not None else ('hloc', 'yolo')
+    display_enabled = observer is None or observer.display
+    show_map = display_enabled and 'hloc' in workers
+    show_overlay = display_enabled and 'yolo' in workers
+    if args.duration is None:
+        args.duration = 0
     if args.navigate_first and args.cloud is None:
         args.cloud = DEFAULT_MAPS / 'yu_jing' / 'fused.ply'
-    if args.warmup < 1 or args.duration < 0:
+    if args.warmup < 1 or not math.isfinite(args.duration) or args.duration < 0:
         parser.error('warmup must be positive and duration nonnegative')
-    from capture import Capture, SOURCE, windows
-    from window_selection import open_window, window_problem
-    from overlay import NavigationStatus, Overlay
     import win32api
     import win32con
     import win32gui
@@ -129,7 +141,7 @@ def main(session_log):
         else:
             if isinstance(saved, dict):
                 config = saved
-    capture = overlay = mapping = job = None
+    capture = overlay = mapping = job = mouse = None
     calibration = None
     calibration_status = None
     processes = []
@@ -149,45 +161,60 @@ def main(session_log):
         return process
 
     try:
-        opened = open_window(windows, Capture, lambda item: window_problem(item, SOURCE),
-                             title=args.title, saved=config, navigate=args.navigate_first,
-                             force_select=args.select_window)
-        if opened is None:
-            print('已取消窗口选择。', flush=True)
-            return
-        target, capture = opened
-        from run_hloc import map_reference, ready_reference
-        from map_selection import resolve_map, select_map
+        target = None
+        if observer is not None:
+            capture = observer.open_source()
+        if capture is None:
+            from capture import Capture, SOURCE, windows
+            from tools.window_selection import open_window, window_problem
+            opened = open_window(windows, Capture, lambda item: window_problem(item, SOURCE),
+                                 title=args.title, saved=config, navigate=args.navigate_first,
+                                 force_select=args.select_window)
+            if opened is None:
+                print('已取消窗口选择。', flush=True)
+                return
+            target, capture = opened
+            args.title = target[1]
+        cloud = reference = store = None
+        if 'hloc' in workers:
+            from run_hloc import map_reference, ready_reference
+            from tools.map_selection import resolve_map, select_map
 
-        selected = (resolve_map(args.cloud, map_reference, ready_reference,
-                                cache_root=args.cloud.resolve().parent / '.hloc-cache') if args.cloud
-                    else select_map(args.maps_dir, map_reference, ready_reference,
-                                    prepare_missing=lambda cloud, images: prepare_reference(cloud, images, conda)))
-        if selected is None:
-            print('Map selection cancelled.', flush=True)
-            return
-        cloud, reference = selected
-        if args.reference and args.reference.resolve() != reference:
-            raise RuntimeError(f'Reference does not match the selected point cloud. Expected: {reference}')
-        if args.navigate_first:
-            from skyframework.navigation import read_destination
-            destination, cloud_digest = read_destination(ROOT / 'map_targets' / 'yu_jing.json', cloud)
+            selected = (resolve_map(args.cloud, map_reference, ready_reference,
+                                    cache_root=args.cloud.resolve().parent / '.hloc-cache') if args.cloud
+                        else select_map(args.maps_dir, map_reference, ready_reference,
+                                        prepare_missing=lambda cloud, images: prepare_reference(cloud, images, conda)))
+            if selected is None:
+                print('Map selection cancelled.', flush=True)
+                return
+            cloud, reference = selected
+            if args.reference and args.reference.resolve() != reference:
+                raise RuntimeError(f'Reference does not match the selected point cloud. Expected: {reference}')
+            if args.navigate_first:
+                from skyframework.navigation import read_destination
+                destination, cloud_digest = read_destination(ROOT / 'map_targets' / 'yu_jing.json', cloud)
+            else:
+                with cloud.open('rb') as stream:
+                    cloud_digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+            from skyframework.calibration_store import CalibrationStore
+            if observer is None:
+                prepare_data_directory()
+            store = CalibrationStore(DATA_DIR, cloud_digest)
+            args.cloud = cloud
+        if observer is not None:
+            observer.start(cloud, reference, show_map, show_overlay, hwnd=target[0] if target else None)
         else:
-            with cloud.open('rb') as stream:
-                cloud_digest = hashlib.file_digest(stream, 'sha256').hexdigest()
-        from skyframework.calibration_store import CalibrationStore
-        prepare_data_directory()
-        store = CalibrationStore(DATA_DIR, cloud_digest)
-        window_config = {'title': target[1], 'class': target[2]}
-        if args.navigate_first:
-            config['navigation_window'] = window_config
-        else:
-            config.update(window_config)
-        config['reference'] = str(reference)
-        try:
-            CONFIG.write_text(json.dumps(config, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
-        except OSError as error:
-            print(f'无法保存窗口选择：{error}', flush=True)
+            window_config = {'title': target[1], 'class': target[2]}
+            if args.navigate_first:
+                config['navigation_window'] = window_config
+            else:
+                config.update(window_config)
+            if reference is not None:
+                config['reference'] = str(reference)
+            try:
+                CONFIG.write_text(json.dumps(config, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+            except OSError as error:
+                print(f'无法保存窗口选择：{error}', flush=True)
 
         mapping_name = f'SkyLive_{uuid.uuid4().hex}'
         mapping = mmap.mmap(-1, HEADER.size + SIZE, tagname=mapping_name)
@@ -196,15 +223,19 @@ def main(session_log):
         limits['BasicLimitInformation']['LimitFlags'] |= win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
         win32job.SetInformationJobObject(job, win32job.JobObjectExtendedLimitInformation, limits)
 
-        overlay = Overlay()
+        if show_overlay:
+            from tools.overlay import NavigationStatus, Overlay
+            overlay = Overlay()
         child_env = dict(os.environ, PYTHONIOENCODING='utf-8')
-        workers = [('hloc', 'hloc-sky'), ('yolo', 'yolo-sky')]
-        for kind, env in workers:
-            command = [os.environ['COMSPEC'], '/c', conda, 'run', '--no-capture-output', '-n', env, 'python', '-u', str(ROOT / 'tools' / 'live_worker.py'), kind, '--mapping', mapping_name, '--reference', str(reference), '--gpu-device', args.gpu_device, '--warmup', str(args.warmup)]
-            if kind == 'hloc' and not args.navigate_first:
-                zoom_log = session_log.with_suffix('.zoom.jsonl')
-                command.extend(['--zoom-log', str(zoom_log)])
-                print(f'[hloc] 观测模式变焦记录 {zoom_log}', flush=True)
+        worker = observer.worker_command() if observer is not None else [str(ROOT / 'tools' / 'live_worker.py')]
+        for kind in workers:
+            env = f'{kind}-sky'
+            command = [os.environ['COMSPEC'], '/c', conda, 'run', '--no-capture-output', '-n', env, 'python', '-u', *worker, kind,
+                       '--mapping', mapping_name, '--gpu-device', args.gpu_device, '--warmup', str(args.warmup)]
+            if kind == 'hloc':
+                command.extend(['--reference', str(reference)])
+            else:
+                command.extend(['--yolo-fps', str(args.yolo_fps)])
             process = launch(command, cwd=ROOT, env=child_env, stdin=subprocess.PIPE if kind == 'hloc' else subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding='utf-8', errors='replace', creationflags=subprocess.CREATE_NO_WINDOW)
             if kind == 'hloc':
                 hloc_worker = process
@@ -215,26 +246,44 @@ def main(session_log):
                 hloc_worker.stdin.write(json.dumps(command) + '\n')
                 hloc_worker.stdin.flush()
 
-        store.restore_distance(send_hloc_command)
+        if store is not None:
+            store.restore_distance(send_hloc_command)
+
+        if (observer is None and target and 'hloc' in workers
+                and os.environ.get('HLOC_LOCAL_REFRESH') != '0'
+                and os.environ.get('HLOC_ADAPTIVE_REFRESH') != '0'):
+            try:
+                from tools.window_mouse import WindowMouse
+                mouse = WindowMouse(target[0])
+            except Exception as error:
+                print(f'鼠标位移不可用，使用视觉预测。{error}', flush=True)
 
         def publish():
             item = capture.read()
             if item is not None:
                 sequence, timestamp, image = item
+                path = None
+                if mouse is not None:
+                    path = mouse.sample(timestamp).get('path_100ms')
+                elif observer is not None and 'hloc' in workers:
+                    path = observer.mouse_path(timestamp)
+                counts = -1.0 if path is None else path
                 version = sequence * 2
                 mapping.seek(0)
-                mapping.write(HEADER.pack(version - 1, timestamp))
+                mapping.write(HEADER.pack(version - 1, timestamp, counts))
                 mapping.write(image.tobytes())
                 mapping.seek(0)
-                mapping.write(HEADER.pack(version, timestamp))
+                mapping.write(HEADER.pack(version, timestamp, counts))
 
-        command = [os.environ['COMSPEC'], '/c', conda, 'run', '--no-capture-output', '-n', 'hloc-sky', 'python', '-u', str(ROOT / 'tools' / 'map_viewer.py'), '--cloud', str(cloud)]
-        viewer = launch(command, cwd=ROOT, env=child_env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding='utf-8', errors='replace', creationflags=subprocess.CREATE_NO_WINDOW)
-        threading.Thread(target=reader, args=(viewer, 'map', events), daemon=True).start()
+        if show_map:
+            command = [os.environ['COMSPEC'], '/c', conda, 'run', '--no-capture-output', '-n', 'hloc-sky', 'python', '-u', str(ROOT / 'tools' / 'map_viewer.py'), '--cloud', str(cloud)]
+            viewer = launch(command, cwd=ROOT, env=child_env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding='utf-8', errors='replace', creationflags=subprocess.CREATE_NO_WINDOW)
+            threading.Thread(target=reader, args=(viewer, 'map', events), daemon=True).start()
 
-        mode = 'hloc'
+        mode = workers[0]
         f12_down = False
-        map_available = yolo_available = True
+        map_available = show_map
+        yolo_available = 'yolo' in workers
         map_ready = False
         yolo_result, yolo_time = [], 0.0
         last_print = 0.0
@@ -247,6 +296,8 @@ def main(session_log):
                     viewer.stdin.flush()
                 except (OSError, ValueError) as error:
                     map_available = False
+                    if observer is not None:
+                        raise RuntimeError('Map viewer connection lost') from error
                     print(f'[map] 无法向点云地图发送数据：{error}', flush=True)
 
         def request_display(mode):
@@ -266,7 +317,8 @@ def main(session_log):
         def update_live():
             nonlocal f12_down, map_available, map_ready, yolo_available
             nonlocal yolo_result, yolo_time, last_print
-            pressed = bool(win32api.GetAsyncKeyState(win32con.VK_F12) & 0x8000)
+            pressed = (show_map and show_overlay
+                       and bool(win32api.GetAsyncKeyState(win32con.VK_F12) & 0x8000))
             if pressed and not f12_down:
                 set_mode('yolo' if mode == 'hloc' else 'hloc')
             f12_down = pressed
@@ -284,6 +336,8 @@ def main(session_log):
                     continue
                 if args.navigate_first and kind == 'yolo':
                     live_events.append(event)
+                if observer is not None:
+                    observer.on_event(kind, event)
                 if name == 'exited':
                     if kind == 'hloc':
                         raise RuntimeError('HLoc worker exited; see output above')
@@ -323,16 +377,28 @@ def main(session_log):
                         yolo_result, yolo_time = event['result'], event['timestamp']
                     if not args.navigate_first and kind == mode and time.monotonic() - last_print >= 1:
                         age = time.monotonic() - event['timestamp']
-                        print(f'[{kind}] frame={event["sequence"]} age={age:.2f}s result={event["result"]}', flush=True)
+                        result = event['result']
+                        if kind == 'hloc' and result is not None:
+                            # Keep camera intrinsics available to navigation, out of session logs.
+                            result = {key: value for key, value in result.items() if key != 'focal_px'}
+                        if observer is not None and kind == 'yolo':
+                            result = f'{len(result or [])} 个检测目标'
+                            if show_overlay and win32gui.GetForegroundWindow() != target[0]:
+                                result += '（采集窗口在后台，切回前台即可显示检测框）'
+                        print(f'[{kind}] frame={event["sequence"]} age={age:.2f}s result={result}', flush=True)
                         last_print = time.monotonic()
             if latest_pose is not None and mode == 'hloc':
                 display({'event': 'result', 'timestamp': latest_pose['timestamp'],
                          'result': latest_pose['result']})
-            overlay.update(target[0], mode == 'yolo', yolo_result if time.monotonic() - yolo_time < 1 else [])
+            if overlay is not None:
+                overlay.update(target[0], mode == 'yolo', yolo_result if time.monotonic() - yolo_time < 1 else [])
             return live_events
 
+        if observer is not None:
+            return observer.run(update_live, processes)
+
         if args.navigate_first:
-            from live_navigation import run_navigation
+            from tools.live_navigation import run_navigation
             from skyframework.navigation import ForwardHistory
             from skyframework.calibration_store import VisualHistory
             run_navigation(target[0], update_live, destination, args.duration, send_hloc_command,
@@ -388,35 +454,38 @@ def main(session_log):
                 calibration_status.update(title, detail)
             time.sleep(0.005)
     finally:
-        if calibration is not None:
-            calibration.close()
-        if calibration_status is not None:
-            calibration_status.close()
-        if job is not None:
-            job.Close()
-        for process in processes:
-            process.wait(timeout=10)
-        if capture is not None:
-            capture.close()
-        if overlay is not None:
-            overlay.close()
-        if mapping is not None:
-            mapping.close()
+        # Register cleanup before writing reports so an I/O failure cannot orphan workers.
+        with ExitStack() as cleanup:
+            for resource in (mouse, mapping, overlay, capture):
+                if resource is not None:
+                    cleanup.callback(resource.close)
+            for process in processes:
+                cleanup.callback(process.wait, timeout=10)
+            if job is not None:
+                cleanup.callback(job.Close)
+            for resource in (calibration_status, calibration):
+                if resource is not None:
+                    cleanup.callback(resource.close)
+            if observer is not None:
+                observer.finish()
 
 
-if __name__ == '__main__':
+def run_logged(args=None, *, observer=None, log_dir=None):
+    log_dir = LOG_DIR if log_dir is None else log_dir
     session_started = datetime.now().astimezone()
-    LOG_DIR.mkdir(parents=True, exist_ok=True)
-    log_file = LOG_DIR / f'sky-live-{session_started:%Y%m%d-%H%M%S-%f}-{uuid.uuid4().hex[:8]}.log'
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_file = log_dir / f'sky-live-{session_started:%Y%m%d-%H%M%S-%f}-{uuid.uuid4().hex[:8]}.log'
     log = log_file.open('x', encoding='utf-8', buffering=1)
     sys.stdout = Tee(sys.__stdout__, log)
     sys.stderr = Tee(sys.__stderr__, log)
     print(f'\n===== Sky live session {session_started.isoformat(timespec="seconds")} =====', flush=True)
     print(f'Full session log: {log_file}', flush=True)
     try:
-        main(log_file)
+        return main(args, observer=observer)
     except KeyboardInterrupt:
         print('\nStopped.', flush=True)
+        if args is not None:
+            raise SystemExit(130)
     except Exception:
         traceback.print_exc()
         sys.exit(1)
@@ -425,3 +494,12 @@ if __name__ == '__main__':
         sys.stderr = sys.__stderr__
         log.flush()
         log.close()
+
+
+if __name__ == '__main__':
+    if '--benchmark' in sys.argv[1:]:
+        # Compatibility for the original command-line entry point.
+        from tests.benchmark import main as run_benchmark
+        run_benchmark()
+    else:
+        run_logged()

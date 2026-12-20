@@ -1,11 +1,9 @@
 """Model worker. Launched in the model's own Conda environment."""
 import argparse
-from datetime import datetime
 import json
 import math
 import mmap
 import queue
-import struct
 import sys
 import threading
 import time
@@ -13,8 +11,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-SIZE = 1280 * 720 * 3
-HEADER = struct.Struct('<Qd')
+from tools.live_frame import HEADER, SIZE
 YOLO_FPS = 10
 
 
@@ -36,35 +33,6 @@ def lower_yolo_gpu_priority():
 
 def send(**message):
     print(json.dumps(message, ensure_ascii=False), flush=True)
-
-
-class ZoomLog:
-    """Write one line per map match without sending estimates to the live event queue."""
-    def __init__(self, path):
-        self.stream = None
-        try:
-            self.stream = path.open('x', encoding='utf-8', buffering=1)
-        except OSError as error:
-            print(f'无法创建变焦记录 {error}', file=sys.stderr, flush=True)
-
-    def __call__(self, sample):
-        if self.stream is None:
-            return
-        captured = datetime.fromtimestamp(time.time() - (time.monotonic() - sample['timestamp'])).astimezone()
-        try:
-            self.stream.write(json.dumps({'captured_at': captured.isoformat(timespec='milliseconds'), **sample},
-                                         allow_nan=False, separators=(',', ':')) + '\n')
-        except (OSError, ValueError) as error:
-            print(f'变焦记录已停止 {error}', file=sys.stderr, flush=True)
-            self.close()
-
-    def close(self):
-        if self.stream is not None:
-            try:
-                self.stream.close()
-            except OSError:
-                pass
-            self.stream = None
 
 
 def player_result(pose):
@@ -118,15 +86,17 @@ def apply_hloc_command(model, command):
     return model.session.player_tracker.calibration_status()
 
 
-def main():
+def main(argv=None, *, observer=None):
     parser = argparse.ArgumentParser()
     parser.add_argument('kind', choices=('hloc', 'yolo'))
     parser.add_argument('--mapping', required=True)
     parser.add_argument('--reference')
-    parser.add_argument('--zoom-log', type=Path)
     parser.add_argument('--gpu-device', default='auto')
     parser.add_argument('--warmup', type=int, default=30)
-    args = parser.parse_args()
+    parser.add_argument('--yolo-fps', type=int, default=YOLO_FPS)
+    args = parser.parse_args(argv)
+    if args.yolo_fps <= 0:
+        parser.error('--yolo-fps must be positive')
     import numpy as np
     import cv2
     from skyframework.core import Frame
@@ -153,7 +123,7 @@ def main():
             if gpu_index not in nvidia:
                 raise RuntimeError(f'YOLO requires an NVIDIA GPU; available adapters: {available}')
         model = DirectMLDetector('sky.onnx', str(gpu_index))
-        device = f'{model.device_name} | sky.onnx input {model.input_shape} | max {YOLO_FPS} FPS | {priority}'
+        device = f'{model.device_name} | sky.onnx input {model.input_shape} | max {args.yolo_fps} FPS | {priority}'
         next_prediction = 0.0
     labels = list(model.names.values()) if args.kind == 'yolo' else None
     send(kind=args.kind, event='loaded', device=device, labels=labels)
@@ -161,13 +131,11 @@ def main():
     previous = 0
     warmed = 0
     commands = queue.SimpleQueue()
-    zoom_log = None
     if args.kind == 'hloc':
-        if args.zoom_log is not None:
-            zoom_log = ZoomLog(args.zoom_log)
-            model.session.zoom_log = zoom_log
         threading.Thread(target=read_commands, args=(sys.stdin, commands), daemon=True).start()
     try:
+        if observer is not None:
+            observer.on_model(args.kind, model)
         while True:
             if args.kind == 'yolo':
                 # Wait before copying the latest frame. Never queue or replay skipped frames.
@@ -184,7 +152,7 @@ def main():
                 else:
                     send(kind='hloc', event='calibration', request_id=command['request_id'], **status)
             mapping.seek(0)
-            version, timestamp = HEADER.unpack(mapping.read(HEADER.size))
+            version, timestamp, counts = HEADER.unpack(mapping.read(HEADER.size))
             if version == previous or version == 0 or version & 1:
                 time.sleep(0.005)
                 continue
@@ -195,13 +163,15 @@ def main():
             previous = version
             image = np.frombuffer(data, dtype=np.uint8).reshape((720, 1280, 3))
             frame = Frame(version // 2, timestamp, image)
+            if observer is not None and warmed >= args.warmup:
+                observer.before_frame()
             if args.kind == 'hloc':
                 if warmed < args.warmup:
                     model.localizer.locate(image)
                     model.localizer.torch.cuda.synchronize()
                     result = None
                 else:
-                    pose = model.update(frame)
+                    pose = model.update(frame, mouse_path_100ms=counts if counts >= 0 else None)
                     result = player_result(pose)
                     if result is not None:
                         result['focal_px'] = float(model.session.active.camera.params[0])
@@ -210,7 +180,7 @@ def main():
                             result['orbit_model'] = model.session.player_tracker.export_orbit()
             else:
                 bgr = cv2.cvtColor(image, cv2.COLOR_RGB2BGR)
-                next_prediction = time.perf_counter() + 1 / YOLO_FPS
+                next_prediction = time.perf_counter() + 1 / args.yolo_fps
                 result = model.predict(bgr)
             if warmed < args.warmup:
                 warmed += 1
@@ -218,13 +188,13 @@ def main():
                 if warmed == args.warmup:
                     send(kind=args.kind, event='ready')
             else:
-                send(kind=args.kind, event='result', sequence=frame.sequence, timestamp=timestamp, result=result)
+                fields = observer.result_fields() if observer is not None else {}
+                send(kind=args.kind, event='result', sequence=frame.sequence, timestamp=timestamp,
+                     result=result, **fields)
     finally:
         mapping.close()
         if args.kind == 'hloc':
             model.close()
-        if zoom_log is not None:
-            zoom_log.close()
 
 
 if __name__ == '__main__':

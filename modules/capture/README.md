@@ -1,9 +1,33 @@
-# Window capture module
+# Sky-Capture 窗口采集模块
 
-Standalone Windows Graphics Capture adapter derived from the YOLO project's `realtime.py`. Uses the `sky-capture` Conda environment. `windows()` lists windows; `Capture(hwnd).read()` returns `(sequence, monotonic_timestamp, RGB image)` or `None` for no new frame. Call `close()` when finished. The current capture requires a 1920x1080 client area and produces 1280x720 RGB.
+Sky-Capture 使用 Windows 图形捕获（WGC）实时采集指定窗口的画面，输出 **1280×720 的 RGB 图像**。采集代码源自 YOLO 项目的 `realtime.py`，可以独立运行，无需安装 YOLO。
 
-The captured texture may differ by up to 2% from the client size due to Windows scaling or borders; near-16:9 textures are resized to the output dimensions. Larger mismatches are rejected.
+## 快速开始
 
-## 独立预览
+1. 首次使用时，在项目根目录打开 Anaconda Prompt，运行 `conda env create -f environment.yml` 创建 `sky-capture` 环境。
+2. 打开目标窗口，将客户区（不含标题栏和边框的画面区域）设为 **1920×1080**。
+3. 双击 [start.bat](start.bat)，选择目标窗口，点击“开始预览”。如果列表中没有目标窗口，请检查窗口是否已最小化、客户区尺寸是否符合要求，然后点击“刷新”。
 
-在本目录运行 `conda env update -n sky-capture -f environment.yml`，然后双击 `start.bat`。按编号选择客户区为 1920 × 1080 的可见窗口。预览时保持窗口未最小化，按 Esc 或关闭预览窗口退出。
+也可以在 `sky-capture` 环境中运行 `python tests/demo.py` 启动预览。
+
+## 置顶预览
+
+选择框和预览窗口都会置顶，目标窗口的层级保持不变。你可以拖动或缩放预览窗口，标题栏会显示实时采集帧率。
+
+- 点击预览窗口后按 `S`，将当前帧保存为 `screenshots/` 下的 PNG 文件。保存的图像始终为 1280×720，不受预览窗口大小影响。
+- 按 `Esc` 或关闭预览窗口即可退出。
+
+采集期间请保持目标窗口可见。关闭、隐藏或最小化目标窗口都会中断采集。
+
+## Python 接口
+
+| 调用方式 | 作用 |
+| --- | --- |
+| `windows()` | 列出可见窗口，每项包含窗口句柄、标题和类名。 |
+| `cap = Capture(hwnd)` | 使用窗口句柄 `hwnd` 启动采集。 |
+| `cap.read()` | 有新帧时返回 `(帧序号, 单调时钟时间戳, RGB 图像)`，没有新帧时返回 `None`。 |
+| `cap.close()` | 停止采集并释放资源。 |
+
+## 画面尺寸限制
+
+目标窗口的客户区必须为 1920×1080。受 Windows 缩放或窗口边框影响，系统返回的图像尺寸可能略有偏差。模块允许宽度和高度分别偏差最多 2%，宽高比相对 16∶9 偏差最多 1%。超出任一范围时，模块会报错并停止处理该帧。

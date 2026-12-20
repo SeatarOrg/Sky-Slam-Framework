@@ -15,10 +15,6 @@ targets.json
 *.ckpt
 
 # Local development and runtime files
-tests/
-test/
-test_*.py
-*_test.py
 __pycache__/
 *.py[cod]
 .pytest_cache/
@@ -35,3 +31,7 @@ __pycache__/
 screenshots/
 runs/
 /modules/hloc/docs/records/
+/modules/hloc/docs/backups/
+/modules/Sky-Control-publish/
+/work/
+/docx/SLOW-MOTION-*

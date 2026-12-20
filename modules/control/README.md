@@ -1,6 +1,6 @@
 # 脚本与鼠标控制模块
 
-使用 `sky-control` Conda 环境。
+使用 `sky-control` Conda 环境。鼠标运动曲线工具迁自 `D:/mlpok/Documents/sky/Script`，源目录保留。
 
 ## 环境与启动
 
@@ -49,4 +49,4 @@ move_mouse(800, 450, profile="my-recording.json")
 
 开始时发送带唯一 `request_id` 的 `begin_calibration`，等待 HLoc 返回同编号的相机位姿，再由 `RecordedCameraTurn` 使用本模块 `Curve/点球录制-01.json` 分段水平转动。每段都读取 HLoc 实测转角以调整鼠标位移，直到该请求的 `calibration_state` 为 `complete`。旧玩家位置或旧距离不代表新校准成功；结束或中止时发送同编号的 `cancel_calibration`。
 
-HLoc 负责相机定位、70° 判断、轨迹旋转中心拟合、局部地面高度和玩家脚下坐标，不使用屏幕中心射线测距。校准时站在地面保持静止；已有距离也能显式重新标定，校准中失锁保留本轮基准。脚本负责自动输入与等待结果，F11 和导航入口复用同一个 `calibrate_orbit`；拟合失败显示 HLoc 具体原因。
+HLoc 负责相机定位、70° 判断、轨迹旋转中心拟合、局部地面高度和玩家脚下坐标，不使用屏幕中心射线测距。校准时站在地面保持静止；已有距离也能显式重新标定，校准中失锁保留本轮基准。脚本负责自动输入与等待结果，F11 和导航入口复用同一个 `calibrate_orbit`；拟合失败显示 HLoc 具体原因。测试位于框架 `tests/test_camera_calibration.py` 和 `tests/test_hloc_commands.py`，使用合成相机观测，不操作真实游戏。

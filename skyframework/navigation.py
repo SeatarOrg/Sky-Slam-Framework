@@ -116,7 +116,7 @@ def _measure_movement_once(key, title, observe, tap, log, progress, duration=CAL
 
 
 def calibrate_movement(observe, tap, log=print, *, progress=lambda title, detail: None,
-                       ground_up=lambda: (0, 0, 1), observe_before=None):
+                       ground_up=lambda: (0, 0, 1), observe_before=None, on_measurement=None):
     """Average the measured speeds of all WSWS steps above the position noise floor."""
     vectors = []
     for index, key in enumerate(WS_CALIBRATION_KEYS, 1):
@@ -124,6 +124,8 @@ def calibrate_movement(observe, tap, log=print, *, progress=lambda title, detail
         progress(title, '移动前检查距离及方位并重新定位玩家')
         vector, noise = _measure_movement_once(key, title, observe, tap, log, progress,
                                                observe_before=observe_before)
+        if on_measurement:
+            on_measurement(index)
         if not all(map(math.isfinite, vector)) or not math.isfinite(noise):
             raise RuntimeError(f'{key} 移动测量包含无效坐标或定位抖动')
         if length(vector) <= noise:
@@ -298,7 +300,7 @@ class CameraMovement:
 
 
 def navigate(target, observe, tap, log=print, *, progress=lambda title, detail: None,
-             speeds=None, movement=None, prepare_forward=None, history=None, handoff_radius=None):
+             speeds=None, movement=None, prepare_forward=None, history=None, handoff_radius=None, on_step=None):
     """Use NavigationFix observations for camera-relative movement, or fixed map speeds offline."""
     if prepare_forward is not None and movement is None:
         raise ValueError('Forward navigation requires camera-relative movement')
@@ -375,6 +377,8 @@ def navigate(target, observe, tap, log=print, *, progress=lambda title, detail: 
 
         label = '+'.join(keys)
         progress(title, f'按住 {label} {duration:.2f} 秒  ·  剩余 {distance:.2f} 地图单位')
+        if on_step:
+            on_step(step, distance)
         held = tap(keys, duration)
         if not math.isfinite(held) or held <= 0:
             raise RuntimeError(f'{label} 未取得有效按键时长')
@@ -383,6 +387,8 @@ def navigate(target, observe, tap, log=print, *, progress=lambda title, detail: 
         after = endpoint.position if movement is not None else endpoint
         delta = sub(after, before)
         remaining_distance = math.dist(after, target)
+        if on_step:
+            on_step(step, remaining_distance)
         log(f'[nav] {label} projected={projected_seconds:.3f}s planned={duration:.3f}s '
             f'held={held:.3f}s before={before} after={after} delta={delta} '
             f'predicted_distance={predicted_distance:.3f} distance_to_target={remaining_distance:.3f}')

@@ -11,7 +11,7 @@ import threading
 import time
 import uuid
 
-from modules.control.calibration import (RecordedCameraTurn, calibrate_orbit,
+from modules.control.calibration import (JITTER, RecordedCameraTurn, calibrate_orbit,
                                          measure_orbit_with_pitch_retry)
 from modules.hloc.player_localization.geometry import (
     dot, horizontal_angle, horizontal_basis, length, mul, sub, unit,
@@ -29,6 +29,33 @@ PLAYER_POSITION_TOLERANCE = 0.12
 
 class LocalizationTimeout(RuntimeError):
     """A fresh pose did not arrive before the observation deadline."""
+
+
+def zoom_localized(observe, refresh, *, force=False, log=print):
+    try:
+        if not force:
+            observe(player=False, timeout=.65)
+        # refresh already enforces a 400 ms rest, a new request ID and
+        # stationary player observations. It can restart a lost camera track.
+        result = refresh(None, timeout=8 if force else 3)
+    except LocalizationTimeout as error:
+        log(f'[visual] HLoc timeout force={force} reason={error}')
+        return False
+    log(f'[visual] HLoc recovered position={result["position"]} force={force}')
+    return True
+
+
+def finish_visual_navigation(condition, actions, tap, turn, tilt, report, observe, refresh, *, log=print, ui=None):
+    # approach only returns after confirming the prompt and closing the last
+    # motion sample. Interaction can change the view and must never be undone.
+    report('已确认交互提示', '按 F 交互')
+    held = tap('F', .075)
+    log(f'[visual] Interaction key=F held={held:.3f}s')
+    if condition == 'zoom':
+        if ui:
+            ui.progress('recovering', '恢复定位')
+        recover(actions, lambda: zoom_localized(observe, refresh, log=log), tap, turn, tilt, report, log,
+                global_fix=lambda: zoom_localized(observe, refresh, force=True, log=log))
 
 
 class CameraDistanceChanged(RuntimeError):
@@ -66,8 +93,8 @@ class ViewCalibration:
     left: float | None = None
     right: float | None = None
 
-    def rate(self, camera):
-        side = rear_side(camera)
+    def rate(self, camera=None):
+        side = rear_side(camera) if camera is not None else None
         if side == '左后方' and self.left is not None:
             return self.left
         if side == '右后方' and self.right is not None:
@@ -257,7 +284,7 @@ def probe_side(before, after, log):
 
 
 def ensure_player_distance(observe_camera, locate_player, measure_distance, turn, tilt,
-                           progress, log=print, *, view=None, switch_side=None):
+                           progress, log=print, *, view=None, switch_side=None, restore_view=True):
     """Reuse the offset only if a random camera turn leaves the player in place."""
     current = observe_camera()
 
@@ -302,22 +329,28 @@ def ensure_player_distance(observe_camera, locate_player, measure_distance, turn
             after = {**after, 'position': after['mirror_position'], 'orbit_revision': revision}
             selected = rear_side(after)
             log(f'[nav] mirror switch side={selected} orbit_revision={revision}')
-            progress('已切换镜头方位', f'{selected}，恢复视角并确认玩家位置')
+            progress('已切换镜头方位', f'{selected}，确认玩家位置')
 
-        restore_camera_view(after, before, unit(before['orbit_up']), turn, tilt,
-                            observe_camera, progress, view=view)
-        restored = locate_player(before)
-        if restored['orbit_revision'] != before['orbit_revision']:
-            raise CameraDistanceChanged('恢复视角时测距版本已变化')
-        shift, tolerance = position_shift(baseline, restored['position_measurement'])
-        log(f'[nav] distance validation 恢复视角后 player_shift={shift:.3f} '
-            f'tolerance={tolerance:.3f} orbit_revision={before["orbit_revision"]}')
-        if shift > tolerance:
-            raise CameraDistanceChanged(f'恢复视角后玩家位置偏移 {shift:.3f}，超过允许误差 {tolerance:.3f}')
+        if restore_view:
+            restore_camera_view(after, before, unit(before['orbit_up']), turn, tilt,
+                                observe_camera, progress, view=view)
+        if restore_view or side == 'mirror':
+            # The probe fix predates the side switch, even when the camera stays put.
+            stage = '恢复视角后' if restore_view else '切换方位后'
+            result = locate_player(before)
+            if result['orbit_revision'] != before['orbit_revision']:
+                raise CameraDistanceChanged(f'{stage}测距版本已变化')
+            shift, tolerance = position_shift(baseline, result['position_measurement'])
+            log(f'[nav] distance validation {stage} player_shift={shift:.3f} '
+                f'tolerance={tolerance:.3f} orbit_revision={before["orbit_revision"]}')
+            if shift > tolerance:
+                raise CameraDistanceChanged(f'{stage}玩家位置偏移 {shift:.3f}，超过允许误差 {tolerance:.3f}')
+        else:
+            result = after
     except CameraDistanceChanged as error:
         return recalibrate(str(error))
     progress('距离及方位验证通过', '反推玩家位置保持一致，复用已有校准')
-    return restored
+    return result
 
 
 def navigation_fix(result):
@@ -326,13 +359,18 @@ def navigation_fix(result):
 
 
 def prepare_forward_move(target, movement, checked_position, observe_camera, locate_player,
-                         turn, progress, log=print, *, start=None, view=None, stop_radius=RADIUS):
+                         turn, progress, log=print, *, start=None, view=None, handoff_radius=None):
     """Turn in place, then confirm the W heading from a fresh player fix before moving."""
     reference = start if start is not None else checked_position()
     rate = .18
     for attempt in range(4):
         fix = navigation_fix(reference)
-        if math.dist(fix.position, target) <= stop_radius:
+        distance = math.dist(fix.position, target)
+        if handoff_radius is None and distance <= RADIUS:
+            return fix
+        handoff = handoff_radius is not None and distance <= handoff_radius
+        # Face the target before visual handoff unless its bearing is indeterminate.
+        if handoff and length(right_of(sub(target, fix.position), unit(fix.up))) <= JITTER:
             return fix
         error = movement.heading_error(fix, target)
         log(f'[nav] forward alignment error={error:.1f}° orbit_revision={reference["orbit_revision"]}')
@@ -352,7 +390,8 @@ def prepare_forward_move(target, movement, checked_position, observe_camera, loc
                     previous_rate = rate = calibrated
                     log(f'[nav] forward view rate={rate:.4f}°/count')
             counts = max(-192, min(192, round(error / rate)))
-            progress('正在对准前进方向', f'水平偏差 {error:.1f}°，对准后按 W 前进')
+            action = '对准后进入视觉导航' if handoff else '对准后按 W 前进'
+            progress('正在对准前进方向', f'水平偏差 {error:.1f}°，{action}')
             turn(counts)
             camera = observe_camera()
             if camera.get('orbit_revision') != reference['orbit_revision']:
@@ -376,7 +415,7 @@ def prepare_forward_move(target, movement, checked_position, observe_camera, loc
 
 
 def navigate_forward(target, movement, checked_position, observe_camera, locate_player,
-                     turn, tap, progress, log=print, *, history=None, view=None, handoff_radius=None):
+                     turn, tap, progress, log=print, *, history=None, view=None, handoff_radius=None, ui=None):
     # The preceding endpoint is also the next start while the player is stationary.
     endpoint = None
 
@@ -387,27 +426,40 @@ def navigate_forward(target, movement, checked_position, observe_camera, locate_
 
     def prepare():
         nonlocal endpoint
+        if ui:
+            ui.progress('aligning', '对准目标')
         start, endpoint = endpoint, None
         return prepare_forward_move(target, movement, checked_position, observe_camera,
                                     locate_player, turn, progress, log, start=start, view=view,
-                                    stop_radius=handoff_radius or RADIUS)
+                                    handoff_radius=handoff_radius)
+
+    def on_step(step, distance):
+        ui.progress('hloc_moving', '按地图定位移动', step=step, distance=distance)
 
     navigate(target, observe_endpoint, tap, log, progress=progress, movement=movement,
-             prepare_forward=prepare, history=history, handoff_radius=handoff_radius)
+             prepare_forward=prepare, history=history, handoff_radius=handoff_radius,
+             on_step=on_step if ui else None)
 
 
-def project_player(camera):
-    offset = sub(camera['position'], camera['camera_position'])
+def project_point(camera, point):
+    offset = sub(point, camera['camera_position'])
     right, forward = camera['camera_right'], camera['direction']
     down = right_of(forward, right)
     depth = dot(offset, forward)
     if depth <= 0:
-        raise RuntimeError('玩家不在镜头前方，请重新测距')
+        return None
     scale = camera['focal_px'] / depth
     return CENTER[0] + dot(offset, right) * scale, CENTER[1] + dot(offset, down) * scale
 
 
-def aim_at_point(target, camera, turn, tilt, observe_camera, progress, view, log=print):
+def project_player(camera):
+    hint = project_point(camera, camera['position'])
+    if hint is None:
+        raise RuntimeError('玩家不在镜头前方，请重新测距')
+    return hint
+
+
+def aim_at_point(target, camera, turn, tilt, observe_camera, progress, view, log=print, *, single_step=False):
     """Recompute the line of sight after each orbit, since the camera moves too."""
     up = unit(camera['orbit_up'])
     for attempt in range(13):
@@ -431,6 +483,8 @@ def aim_at_point(target, camera, turn, tilt, observe_camera, progress, view, log
         else:
             tilt(max(-64, min(64, round(pitch / -.18))))
         camera = observe_camera()
+        if single_step:
+            return camera
     raise RuntimeError('无法将地图目标对准画面中心')
 
 
@@ -475,12 +529,11 @@ def start_hotkey_pressed(down, was_down, enabled, game_focused, movement_idle):
     """Return true only for a fresh hotkey press while its start conditions hold."""
     return down and not was_down and enabled and game_focused and movement_idle
 
-def run_navigation(hwnd, update_live, target, duration, send_command, *, history, store, request_display,
-                   visual_history=None):
+def run_navigation(hwnd, update_live, target, duration, send_command, *, history, store, report_status,
+                   set_mode, visual_history=None, log_event=None, ui=None, on_overlay=None):
     import win32api
     import win32con
     import win32gui
-    from tools.overlay import NavigationStatus
 
     view = ViewCalibration(**store.rates)
     movement_model = store.movement
@@ -489,7 +542,7 @@ def run_navigation(hwnd, update_live, target, duration, send_command, *, history
               f'W offset={math.degrees(movement_model.offset):.2f}°', flush=True)
     print(f'[nav] {view.summary()}，短按 {len(history.short)} 条，长按 {len(history.long)} 条', flush=True)
     updates = queue.SimpleQueue()
-    current_status = last_report = ('正在启动导航', '等待 HLoc 加载')
+    last_report = ('正在启动导航', '等待 HLoc 加载')
 
     def report(title, detail):
         nonlocal last_report
@@ -497,15 +550,28 @@ def run_navigation(hwnd, update_live, target, duration, send_command, *, history
         if message != last_report:
             updates.put(message)
             last_report = message
+
+    def report_event(title, detail):
+        # Only the UI loop writes to the console. Worker progress stays in the queue.
+        report(title, detail)
+        if log_event is not None:
+            log_event(f'{title} · {detail}')
+
     stop = threading.Event()
+    visual_started = threading.Event()
+    previous_mode = None
     observations = queue.Queue()
     last_timestamp = -math.inf
     calibration_id = None
 
     def check():
+        if ui and (ui.cancel_reason or ui.stop_reason):
+            raise InterruptedError('已取消任务')
         if stop.is_set() or win32api.GetAsyncKeyState(win32con.VK_ESCAPE) & 0x8000:
             raise InterruptedError('已停止本次操作')
         if win32gui.GetForegroundWindow() != hwnd:
+            if ui:
+                ui.cancel('focus_lost')
             raise RuntimeError('光·遇已失去前台焦点')
 
     def check_input():
@@ -521,6 +587,8 @@ def run_navigation(hwnd, update_live, target, duration, send_command, *, history
     @contextmanager
     def hold(keys):
         check_input()
+        if keys == 'F' and win32api.GetAsyncKeyState(ord('F')) & 0x8000:
+            raise RuntimeError('F 键已按下，已停止自动交互')
         with ExitStack() as releases:
             for key in keys:
                 check()
@@ -657,6 +725,8 @@ def run_navigation(hwnd, update_live, target, duration, send_command, *, history
         raise RuntimeError('等待 HLoc 确认镜像方位超时')
 
     def measure_camera_distance():
+        if ui:
+            ui.progress('calibrating', '绕转测距')
         # Keep provisional rates out of the live profile until the independent fix succeeds.
         candidate = ViewCalibration(view.left, view.right)
 
@@ -683,9 +753,12 @@ def run_navigation(hwnd, update_live, target, duration, send_command, *, history
                                               report, log=lambda message: print(message, flush=True))
         return {**orbit, 'measured_view': candidate}
 
-    def verified_position(observe_camera, locate_player):
+    def verified_position(observe_camera, locate_player, *, restore_view):
+        if ui:
+            ui.progress('verifying_distance', '检查距离及方位')
         result = ensure_player_distance(observe_camera, locate_player, measure_camera_distance,
-                                        turn, tilt, report, view=view, switch_side=switch_side)
+                                        turn, tilt, report, view=view, switch_side=switch_side,
+                                        restore_view=restore_view)
         store.save_distance(result)
         return result
 
@@ -712,7 +785,8 @@ def run_navigation(hwnd, update_live, target, duration, send_command, *, history
             return current
 
         def checked_position():
-            return verified_position(observe_camera, lambda reference: refresh_player_result(reference, movement_id))
+            return verified_position(observe_camera, lambda reference: refresh_player_result(reference, movement_id),
+                                     restore_view=True)
 
         def measure_position():
             nonlocal orbit
@@ -735,9 +809,12 @@ def run_navigation(hwnd, update_live, target, duration, send_command, *, history
             reference_view = dict(observe_camera())
             print(f'[nav] calibration direction saved camera_right={reference_view["camera_right"]} '
                   f'direction={reference_view["direction"]}', flush=True)
+            def measured(index):
+                ui.progress('measuring_movement', f'已完成 {index}/4 段移动', current=index)
+
             speeds = calibrate_movement(measure_position, tap, progress=report,
                                         ground_up=lambda: orbit['orbit_up'],
-                                        observe_before=prepare_position)
+                                        observe_before=prepare_position, on_measurement=measured if ui else None)
             movement = CameraMovement.from_calibration(speeds['W'], reference_view['camera_right'],
                                                        orbit['orbit_up'])
             orbit = ensure_calibration_direction(
@@ -758,159 +835,192 @@ def run_navigation(hwnd, update_live, target, duration, send_command, *, history
                 print(f'[nav] movement calibration cancel command failed: {error}', flush=True)
             raise
 
-    def localized():
-        try:
-            # Wait for current camera frames before paying for an independent player fix.
-            observe(player=False, timeout=.65)
-            result = refresh_player_result(None, timeout=3)
-        except LocalizationTimeout:
-            return False
-        print(f'[visual] HLoc recovered position={result["position"]}', flush=True)
-        return True
-
     def navigate_to_target(movement):
         def observe_camera():
             check_input()
             return observe(player=False)
 
         def checked_position():
-            return verified_position(observe_camera, refresh_player_result)
+            return verified_position(observe_camera, refresh_player_result, restore_view=False)
 
-        request_display('hloc')
+        if ui:
+            ui.progress('localizing', '获取稳定定位')
         navigate_forward(target.position, movement, checked_position, observe_camera, refresh_player_result,
-                         turn, tap, report, history=history, view=view, handoff_radius=HANDOFF_RADIUS)
-        request_display('yolo')
-        camera = aim_at_point(target.position, observe_camera(), turn, tilt, observe_camera, report, view)
-        actions = approach(target.name, frames, hold, turn, tilt, check, report, rate=view.rate(camera),
-                           player_hint=project_player(camera), focal=camera['focal_px'], history=visual_history)
-        if target.condition == 'zoom':
-            recover(actions, localized, tap, turn, tilt, report)
+                         turn, tap, report, history=history, view=view, handoff_radius=HANDOFF_RADIUS, ui=ui)
+        visual_started.set()
+        if ui:
+            ui.progress('visual_searching', '寻找视觉目标')
+
+        def visual_hold(keys):
+            if ui:
+                ui.progress('visual_approaching', '视觉接近目标')
+            return hold(keys)
+
+        actions = approach(target.name, frames, visual_hold, turn, tilt, check, report,
+                           rate=view.rate(), history=visual_history, on_overlay=on_overlay)
+        if ui:
+            ui.progress('interacting', '确认交互提示')
+        finish_visual_navigation(target.condition, actions, tap, turn, tilt, report, observe, refresh_player_result, ui=ui)
 
     print(f'[nav] first target={target}. F9 measures distance and turn rate; F11 calibrates WSWS movement; '
           'F10 navigates; F12 switches HLoc/YOLO. '
           'Esc cancels the current operation; Ctrl+C exits.', flush=True)
-    window = NavigationStatus(hwnd)
-    try:
-        start = time.monotonic()
-        with ThreadPoolExecutor(max_workers=1) as executor:
-            task = None
-            task_kind = None
-            outcome = None
-            hloc_ready = yolo_ready = False
-            missing = set()
-            frames = queue.Queue(maxsize=4)
-            f9_was_down = f11_was_down = f10_was_down = False
-            try:
-                while not duration or time.monotonic() - start < duration:
+    report_status(*last_report)
+    start = time.monotonic()
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        task = None
+        task_kind = None
+        outcome = None
+        hloc_ready = yolo_ready = False
+        missing = set()
+        frames = queue.Queue(maxsize=4)
+        f9_was_down = f11_was_down = f10_was_down = False
+        try:
+            while not duration or time.monotonic() - start < duration:
+                if ui and ui.stop_reason:
+                    break
+                if not updates.empty():
+                    current_status = updates.get_nowait()
                     while not updates.empty():
                         current_status = updates.get_nowait()
-                    window.update(*current_status)
+                    report_status(*current_status)
 
-                    f9_down = bool(win32api.GetAsyncKeyState(win32con.VK_F9) & 0x8000)
-                    f11_down = bool(win32api.GetAsyncKeyState(win32con.VK_F11) & 0x8000)
-                    f10_down = bool(win32api.GetAsyncKeyState(win32con.VK_F10) & 0x8000)
-                    focused = win32gui.GetForegroundWindow() == hwnd
-                    movement_idle = not any(
-                        win32api.GetAsyncKeyState(ord(key)) & 0x8000 for key in 'WASD')
-                    f9_pressed = start_hotkey_pressed(f9_down, f9_was_down, hloc_ready, focused, movement_idle)
-                    f11_pressed = start_hotkey_pressed(f11_down, f11_was_down, hloc_ready, focused, movement_idle)
-                    f10_pressed = start_hotkey_pressed(f10_down, f10_was_down, hloc_ready and movement_model is not None,
-                                                       focused, movement_idle)
-                    f9_was_down, f11_was_down, f10_was_down = f9_down, f11_down, f10_down
+                f9_down = bool(win32api.GetAsyncKeyState(win32con.VK_F9) & 0x8000)
+                f11_down = bool(win32api.GetAsyncKeyState(win32con.VK_F11) & 0x8000)
+                f10_down = bool(win32api.GetAsyncKeyState(win32con.VK_F10) & 0x8000)
+                focused = win32gui.GetForegroundWindow() == hwnd
+                movement_idle = not any(
+                    win32api.GetAsyncKeyState(ord(key)) & 0x8000 for key in 'WASD')
+                f9_pressed = start_hotkey_pressed(f9_down, f9_was_down, hloc_ready, focused, movement_idle)
+                f11_pressed = start_hotkey_pressed(f11_down, f11_was_down, hloc_ready, focused, movement_idle)
+                f10_pressed = start_hotkey_pressed(f10_down, f10_was_down, hloc_ready and movement_model is not None,
+                                                   focused, movement_idle)
+                f9_was_down, f11_was_down, f10_was_down = f9_down, f11_down, f10_down
 
-                    for event in update_live():
-                        name = event['event']
-                        if event['kind'] == 'yolo':
-                            if name == 'loaded':
-                                missing = {target.name, 'player', 'Interaction'} - set(event['labels'])
-                            elif name in ('ready', 'exited'):
-                                yolo_ready = name == 'ready'
-                            if task_kind == 'navigation' and name in ('result', 'exited'):
-                                if frames.full():
-                                    try:
-                                        frames.get_nowait()
-                                    except queue.Empty:
-                                        pass
-                                frames.put_nowait(event)
-                            continue
-                        if name == 'warmup':
-                            report('正在预热 HLoc', f"已处理 {event['count']} / {event['total']} 帧")
-                        elif name == 'ready':
-                            hloc_ready = True
-                        elif task is not None and name in ('result', 'calibration'):
-                            observations.put(event)
+                # Apply the handoff once on the UI thread, before polling F12.
+                if task_kind == 'navigation' and visual_started.is_set():
+                    visual_started.clear()
+                    if not task.done():
+                        set_mode('yolo')
+                for event in update_live():
+                    name = event['event']
+                    if event['kind'] == 'yolo':
+                        if name == 'loaded':
+                            missing = {target.name, 'player', 'Interaction'} - set(event['labels'])
+                        elif name in ('ready', 'exited'):
+                            yolo_ready = name == 'ready'
+                        if task_kind == 'navigation' and name in ('result', 'exited'):
+                            if frames.full():
+                                try:
+                                    frames.get_nowait()
+                                except queue.Empty:
+                                    pass
+                            frames.put_nowait(event)
+                        continue
+                    if name == 'warmup':
+                        report('正在预热 HLoc', f"已处理 {event['count']} / {event['total']} 帧")
+                    elif name == 'ready':
+                        hloc_ready = True
+                    elif task is not None and name in ('result', 'calibration'):
+                        observations.put(event)
 
-                    if task is not None:
-                        if win32api.GetAsyncKeyState(win32con.VK_ESCAPE) & 0x8000:
-                            stop.set()
-                        if task.done():
-                            operation = {'distance': '距离校准', 'calibration': '综合校准',
-                                         'navigation': '导航'}[task_kind]
-                            retry = {'distance': 'F9', 'calibration': 'F11', 'navigation': 'F10'}[task_kind]
-                            try:
-                                result = task.result()
-                            except InterruptedError:
-                                outcome = (f'{operation}已停止', f'请回到光·遇，按 {retry} 重试')
-                            except (RuntimeError, ValueError, OSError, win32api.error) as error:
-                                print(f'[nav] {operation}失败：{error}', flush=True)
-                                detail = str(error)
-                                if 'does not share a stationary orbit center' in detail:
-                                    detail = '镜头旋转中心拟合未通过。请在开阔处站定。'
-                                outcome = (f'{operation}失败，请按 {retry} 重试', detail)
-                            else:
-                                if task_kind == 'distance':
-                                    hint = '按 F10 导航' if movement_model is not None else '按 F11 校准移动速度'
-                                    outcome = (f'镜头距离 {result:.3f}，{hint}', view.summary())
-                                elif task_kind == 'calibration':
-                                    movement_model = result
-                                    outcome = ('综合校准完成，按 F10 导航', view.summary())
+                if ui:
+                    hotkey = ('distance' if f9_pressed else 'movement' if f11_pressed else
+                              'navigation' if f10_pressed else None)
+                    escape = bool(win32api.GetAsyncKeyState(win32con.VK_ESCAPE) & 0x8000)
+                    action = ui.poll(hotkey, escape, task is not None)
+                    f9_pressed = action == 'distance'
+                    f11_pressed = action == 'movement'
+                    f10_pressed = action == 'navigation'
+                if task is not None:
+                    if (ui and ui.cancel_reason) or win32api.GetAsyncKeyState(win32con.VK_ESCAPE) & 0x8000:
+                        stop.set()
+                    if task.done():
+                        if previous_mode is not None:
+                            set_mode(previous_mode)
+                            previous_mode = None
+                        operation = {'distance': '距离校准', 'calibration': '综合校准',
+                                     'navigation': '导航'}[task_kind]
+                        retry = {'distance': 'F9', 'calibration': 'F11', 'navigation': 'F10'}[task_kind]
+                        try:
+                            result = task.result()
+                        except InterruptedError:
+                            if ui:
+                                ui.cancel('escape')
+                                ui.finish()
+                            outcome = (f'{operation}已停止', f'请回到光·遇，按 {retry} 重试')
+                        except (RuntimeError, ValueError, OSError, win32api.error) as error:
+                            if ui:
+                                if isinstance(error, LocalizationTimeout):
+                                    from tools.ui_catalog import ApiError
+                                    ui.finish(error=ApiError('LOCALIZATION_LOST', str(error)))
                                 else:
-                                    detail = 'HLoc 已恢复定位' if target.condition == 'zoom' else '已停止移动'
-                                    outcome = ('已确认目标交互提示', f'{detail}，按 F10 再次导航')
-                            report(*outcome)
-                            task = task_kind = None
-                    elif f9_pressed:
-                        outcome = None
-                        observations = queue.Queue()
-                        stop.clear()
-                        report('距离校准开始', '正在绕转测距并记录水平转角，请保持角色静止')
-                        task_kind = 'distance'
-                        task = executor.submit(calibrate_distance_only)
-                    elif f11_pressed:
-                        outcome = None
-                        observations = queue.Queue()
-                        stop.clear()
-                        report('综合校准开始', '按 W、S、W、S 测速，绕转测距时同步记录视角')
-                        task_kind = 'calibration'
-                        task = executor.submit(calibrate_route)
-                    elif f10_pressed and (not yolo_ready or missing):
-                        reason = '模型缺少类别 ' + ', '.join(sorted(missing)) if missing else '等待 YOLO 就绪后再按 F10'
-                        outcome = ('无法启动视觉导航', reason)
-                        report(*outcome)
-                    elif f10_pressed:
-                        frames = queue.Queue(maxsize=4)
-                        outcome = None
-                        observations = queue.Queue()
-                        stop.clear()
-                        report('开始导航', '正在前往第一个目标点')
-                        task_kind = 'navigation'
-                        task = executor.submit(navigate_to_target, movement_model)
-                    elif hloc_ready and outcome is None:
-                        if not focused:
-                            report('等待游戏前台', '请切回光·遇并保持角色站定')
-                        elif not movement_idle:
-                            report('等待角色站定', '请松开 WASD，角色静止后再开始校准或导航')
-                        elif movement_model is not None:
-                            if missing:
-                                report('无法启动视觉导航', '模型缺少类别 ' + ', '.join(sorted(missing)))
-                            elif not yolo_ready:
-                                report('等待 YOLO 就绪', 'F9 测距，F11 综合校准')
-                            else:
-                                report('已恢复移动校准，按 F10 导航', view.summary())
+                                    ui.finish(error=error)
+                            print(f'[nav] {operation}失败：{error}', flush=True)
+                            detail = str(error)
+                            if 'does not share a stationary orbit center' in detail:
+                                detail = '镜头旋转中心拟合未通过。请在开阔处站定。'
+                            outcome = (f'{operation}失败，请按 {retry} 重试', detail)
                         else:
-                            report('等待校准', 'F9 绕转测距并记录视角，F11 综合校准移动速度')
-                    time.sleep(0.005)
-            finally:
-                stop.set()
-    finally:
-        window.close()
+                            if ui:
+                                ui.finish(result)
+                            if task_kind == 'distance':
+                                hint = '按 F10 导航' if movement_model is not None else '按 F11 校准移动速度'
+                                outcome = (f'镜头距离 {result:.3f}，{hint}', view.summary())
+                            elif task_kind == 'calibration':
+                                movement_model = result
+                                outcome = ('综合校准完成，按 F10 导航', view.summary())
+                            else:
+                                detail = 'HLoc 已恢复定位' if target.condition == 'zoom' else '已停止移动'
+                                outcome = ('已确认提示并按 F', f'{detail}，按 F10 再次导航')
+                        report_event(*outcome)
+                        task = task_kind = None
+                elif f9_pressed:
+                    outcome = None
+                    observations = queue.Queue()
+                    stop.clear()
+                    report_event('距离校准开始', '正在绕转测距并记录水平转角，请保持角色静止')
+                    task_kind = 'distance'
+                    task = executor.submit(calibrate_distance_only)
+                elif f11_pressed:
+                    outcome = None
+                    observations = queue.Queue()
+                    stop.clear()
+                    report_event('综合校准开始', '按 W、S、W、S 测速，绕转测距时同步记录视角')
+                    task_kind = 'calibration'
+                    task = executor.submit(calibrate_route)
+                elif f10_pressed and (not yolo_ready or missing):
+                    reason = '模型缺少类别 ' + ', '.join(sorted(missing)) if missing else '等待 YOLO 就绪后再按 F10'
+                    if ui:
+                        ui.finish(error=RuntimeError(reason))
+                    outcome = ('无法启动视觉导航', reason)
+                    report_event(*outcome)
+                elif f10_pressed:
+                    frames = queue.Queue(maxsize=4)
+                    outcome = None
+                    observations = queue.Queue()
+                    stop.clear()
+                    report_event('开始导航', '正在前往第一个目标点')
+                    task_kind = 'navigation'
+                    visual_started.clear()
+                    previous_mode = set_mode('hloc')
+                    task = executor.submit(navigate_to_target, movement_model)
+                elif hloc_ready and outcome is None:
+                    if not focused:
+                        report('等待游戏前台', '请切回光·遇并保持角色站定')
+                    elif not movement_idle:
+                        report('等待角色站定', '请松开 WASD，角色静止后再开始校准或导航')
+                    elif movement_model is not None:
+                        if missing:
+                            report('无法启动视觉导航', '模型缺少类别 ' + ', '.join(sorted(missing)))
+                        elif not yolo_ready:
+                            report('等待 YOLO 就绪', 'F9 测距，F11 综合校准')
+                        else:
+                            report('已恢复移动校准，按 F10 导航', view.summary())
+                    else:
+                        report('等待校准', 'F9 绕转测距并记录视角，F11 综合校准移动速度')
+                time.sleep(0.005)
+        finally:
+            stop.set()
+            if previous_mode is not None:
+                set_mode(previous_mode)

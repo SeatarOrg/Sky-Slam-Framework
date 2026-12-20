@@ -13,6 +13,7 @@ def main():
     use_project_hloc()
     import hloc
     print('HLoc source:', hloc.__file__)
+    import win32api, win32con, win32gui
     import tkinter, cv2, h5py, numpy, scipy, PIL, pycolmap, torch, torchvision
     from hloc.extractors.superpoint import SuperPoint
     from hloc.extractors.netvlad import NetVLAD

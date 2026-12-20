@@ -1,0 +1,66 @@
+<Window x:Class="Zhuiguang.Shell"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:local="clr-namespace:Zhuiguang"
+    Title="追光" Topmost="{Binding Settings.Pinned, Mode=OneWay}" Width="590" Height="444" MinWidth="420" MinHeight="416"
+    Icon="../Assets/zhuiguang.ico" Background="Transparent"
+    FontFamily="Microsoft YaHei UI" FontSize="15" Foreground="{StaticResource Ink}"
+    WindowStartupLocation="CenterScreen" WindowStyle="None" UseLayoutRounding="True"
+    TextOptions.TextFormattingMode="Display" TextOptions.TextRenderingMode="Grayscale"
+    SourceInitialized="OnSourceInitialized" StateChanged="OnStateChanged"
+    Loaded="OnLoaded" PreviewKeyDown="OnKeyDown">
+    <WindowChrome.WindowChrome>
+        <WindowChrome CaptionHeight="52" ResizeBorderThickness="6" GlassFrameThickness="0"
+                      CornerRadius="{StaticResource WindowCorners}" UseAeroCaptionButtons="False"/>
+    </WindowChrome.WindowChrome>
+    <Grid x:Name="Frame" ClipToBounds="True" Background="{StaticResource PanelLight}">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="52"/>
+            <RowDefinition/>
+        </Grid.RowDefinitions>
+        <Border Grid.RowSpan="2" BorderBrush="{StaticResource PanelEdge}" BorderThickness="1"
+                CornerRadius="{StaticResource WindowCorners}" IsHitTestVisible="False"/>
+        <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="18,0,0,0">
+            <Image Width="26" Height="26" Source="../Assets/Mark.png" RenderOptions.BitmapScalingMode="HighQuality"/>
+            <TextBlock Text="追光" FontSize="16" FontWeight="SemiBold" Margin="8,0,0,1" VerticalAlignment="Center"/>
+        </StackPanel>
+        <StackPanel HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,10,0"
+                    Orientation="Horizontal" WindowChrome.IsHitTestVisibleInChrome="True">
+            <Button x:Name="LogTab" Style="{StaticResource Caption}" Command="{Binding OpenHistory}" ToolTip="预览记录" AutomationProperties.Name="预览记录">
+                <Path Style="{StaticResource Line}" Data="M2,10 A8,8 0 1 1 3.5,15 M1.5,6 V10 H5.5 M10,5.5 V10 L13,12"/>
+            </Button>
+            <Button x:Name="SettingsTab" Style="{StaticResource Caption}" Command="{Binding OpenSettings}" ToolTip="设置" AutomationProperties.Name="设置">
+                <Path Style="{StaticResource Line}" Data="M8,1 H12 L12.7,3.2 14,4 16.4,3.5 18.4,6.8 16.8,8.6 V10.4 L18.4,12.2 16.4,15.5 14,15 12.7,15.8 12,18 H8 L7.3,15.8 6,15 3.6,15.5 1.6,12.2 3.2,10.4 V8.6 L1.6,6.8 3.6,3.5 6,4 7.3,3.2Z M13,9.5 A3,3 0 1 1 7,9.5 A3,3 0 1 1 13,9.5"/>
+            </Button>
+            <Border Width="1" Height="15" Background="{StaticResource Divider}" Margin="10,0"/>
+            <Button Style="{StaticResource Caption}" Click="MinimizeWindow" ToolTip="最小化" AutomationProperties.Name="最小化">
+                <Path Style="{StaticResource Line}" StrokeThickness="1.2" Data="M0,0 H12"/>
+            </Button>
+            <Button x:Name="SizeButton" Style="{StaticResource Caption}" Click="ResizeWindow" ToolTip="最大化" AutomationProperties.Name="最大化">
+                <Path x:Name="MaxIcon" Style="{StaticResource Line}" StrokeThickness="1.2" Data="M0,0 H11 V11 H0 Z"/>
+            </Button>
+            <Button Style="{StaticResource Caption}" Click="ExitWindow" ToolTip="关闭" AutomationProperties.Name="关闭">
+                <Path Style="{StaticResource Line}" StrokeThickness="1.3" Data="M0,0 L11,11 M11,0 L0,11"/>
+            </Button>
+        </StackPanel>
+        <Grid x:Name="Workspace" Grid.Row="1" Margin="32,0,32,30" MaxWidth="390" MaxHeight="480">
+            <Grid.RenderTransform><TranslateTransform x:Name="PageShift"/></Grid.RenderTransform>
+
+            <local:HomeView x:Name="Home" Visibility="{Binding IsHome, Converter={StaticResource Visible}}"/>
+
+            <Grid x:Name="Detail" Margin="0,12,0,0" Visibility="{Binding IsDetail, Converter={StaticResource Visible}}">
+                <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition/></Grid.RowDefinitions>
+                <StackPanel Orientation="Horizontal" Margin="0,0,0,18">
+                    <Button x:Name="HomeTab" Style="{StaticResource Caption}" Command="{Binding GoHome}" ToolTip="返回首页 (Esc)" AutomationProperties.Name="返回首页">
+                        <Path Style="{StaticResource Line}" StrokeThickness="1.8" Data="M8,1 L1,8 8,15 M1,8 H16"/>
+                    </Button>
+                    <TextBlock x:Name="PageTitle" Text="{Binding PageTitle}" FontSize="20" FontWeight="SemiBold" Margin="6,0,0,0" VerticalAlignment="Center"/>
+                </StackPanel>
+
+                <local:MapView x:Name="Maps" Grid.Row="1" Visibility="{Binding IsMaps, Converter={StaticResource Visible}}"/>
+                <local:HistoryView x:Name="History" Grid.Row="1" Visibility="{Binding IsHistory, Converter={StaticResource Visible}}"/>
+                <local:SettingsView x:Name="Settings" Grid.Row="1" Visibility="{Binding IsSettings, Converter={StaticResource Visible}}"/>
+            </Grid>
+        </Grid>
+    </Grid>
+</Window>

@@ -48,4 +48,4 @@ for box in model.predict(cv2.imread('example.jpg')):
     print(box['label'], box['score'], box['xyxy'])
 ```
 
-独立入口都在 `apps/`。`start.bat` 调用 `apps/realtime.py`。若要只处理一张图片，可在 `yolo-sky` 环境中运行 `python apps/image.py example.jpg`，标注图和 JSON 结果默认写入当前目录下的 `runs/`。
+独立入口都在 `test/`。`start.bat` 调用 `test/realtime.py`。若要只处理一张图片，可在 `yolo-sky` 环境中运行 `python test/image.py example.jpg`，标注图和 JSON 结果默认写入当前目录下的 `runs/`。

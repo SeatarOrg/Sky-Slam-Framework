@@ -1,0 +1,8 @@
+/obj/
+/bin/
+/dist/
+/.vs/
+*.user
+*.suo
+*.csproj.user.*
+*_wpftmp.csproj

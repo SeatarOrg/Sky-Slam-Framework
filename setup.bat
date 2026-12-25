@@ -1,6 +1,9 @@
 @echo off
 setlocal
 cd /d "%~dp0" || exit /b 1
+if not exist "modules\" (
+    mkdir "modules" || exit /b 1
+)
 where conda.bat >nul 2>&1 || (
     echo Run setup.bat in an Anaconda Prompt.
     exit /b 1

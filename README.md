@@ -1,5 +1,7 @@
 # Sky 自动化框架原型
 
+> **本仓库只发布框架。** 采集、定位、识别、控制和桌面端均单独提供。请按[仓库与环境](#仓库与环境)放置所需模块。仅克隆本仓库无法直接启动实时功能，离线演示也需要 HLoc 的玩家定位代码。
+
 这是一个验证模块边界的早期原型。当前支持水平转角达到 70° 时自动反推玩家位置，并在其他帧使用已测距离估算位置；可以离线模拟目标状态和失锁停止。`start_live.bat` 默认进入导航模式。F9 绕转测距时同步校准水平视角，F11 进行距离检查与 WSWS 四次移动校准，F10 使用 HLoc 接近遇境第一个目标点，再由 YOLO 跟踪目标和玩家，确认交互提示后自动按一次 F。需要原有观测模式时运行 `start_observe.bat`；直接运行 `python tools/live.py` 也默认观测模式。
 
 第三方界面可参照 [SkyFramework 界面与框架 JSON 通信协议 v1.1](docx/SkyFramework-UI-API-v1.md) 调用 25 个接口。在项目根目录启动下列常驻进程，按 UTF-8 逐行读写 JSON。收到 `system.ready` 后即可发送请求。普通日志通过 stderr 和会话日志文件输出。
@@ -28,7 +30,7 @@ conda run --no-capture-output -n sky-capture python -X utf8 -u -m tools.ui_api
 
 ## 一键启动模型
 
-在 Visual Studio 中打开 [Zhuiguang.sln](modules/desktop/Zhuiguang.sln) 即可开发追光界面，详见[桌面端调试说明](modules/desktop/README.md)。也可运行 [build.cmd](modules/desktop/build.cmd) 编译后，双击 `modules/desktop/dist/追光.exe`。程序向上查找框架根目录，连接 JSON 接口。选择地图、模式后启动会话。自动查找失败时，在主界面选择采集窗口。模型就绪后可以切换视图或发起任务，点击校准或导航后请在 10 秒内切回游戏并松开 WASD。取消任务保留运行中的模型，停止运行会释放模型，关闭追光时退出框架进程。
+单独取得桌面端后，在 Visual Studio 中打开 `modules/desktop/Zhuiguang.sln`。调试说明见 `modules/desktop/README.md`。也可运行 `modules/desktop/build.cmd` 编译后，双击 `modules/desktop/dist/追光.exe`。程序向上查找框架根目录，连接 JSON 接口。选择地图、模式后启动会话。自动查找失败时，在主界面选择采集窗口。模型就绪后可以切换视图或发起任务，点击校准或导航后请在 10 秒内切回游戏并松开 WASD。取消任务保留运行中的模型，停止运行会释放模型，关闭追光时退出框架进程。
 
 追光默认使用 `client` 渲染。设置里可同时显示点云和检测框，也可分别隐藏运行记录和状态栏。拖动地图标题栏移动窗口，拖动点云旋转，滚轮缩放，双击点云复位。关闭点云后可切换视图恢复。新版框架对未指定 `display.renderer` 的客户端仍使用内置窗口。无界面运行可选择 `none`。
 
@@ -144,7 +146,7 @@ HLoc 非空也可能没有玩家坐标。报告另列出含有效三维玩家坐
 - `lost_points` 为实时跟踪的输入点数减去本次 PnP 内点数，`lost_points_s` 按两次采集的时间差折算。未取得内点数时看 `forward_points` 和 `backward_points`，流失量留空。`active_points` 为本帧处理完接管后的点数。
 - `match_ms` 和 `elapsed_ms` 回填到请求发起帧，前者计到匹配返回，后者计到最终处理结果。分析提前预警时，这两个值只能用于事后验证。鼠标消息按采集时钟对齐，受系统时钟精度、渲染和采集延迟影响，输入与画面变化可能相隔多帧。
 
-诊断依赖 `modules/hloc/hloc_tracking.py` 和 `modules/hloc/live_hloc.py` 提供的可选回调。HLoc 是独立仓库，复制或提交框架时需要同步这两个文件。
+诊断依赖 `modules/hloc/hloc_tracking.py` 和 `modules/hloc/live_hloc.py` 提供的可选回调。请单独安装提供这些回调的 HLoc 版本。
 
 ## 运行模拟与测试
 
@@ -165,7 +167,7 @@ conda run -n yolo-sky python tests/test_video_window.py detect "$env:TEMP\sky-vi
 
 也可以用下方 HLoc 单图命令测试保存的截图。当前 OpenCV 播放窗口的截图底部可能出现白边；画面几何与原视频不完全一致，定位结果需要谨慎使用。
 
-在此目录中，使用任意 Python 3.10 或更新版本：
+以下命令使用 Python 3.10 或更新版本。请先安装 HLoc 的 `player_localization` 包到下表所示位置。完整测试还依赖控制、采集、识别等模块和相应环境。
 
 ```powershell
 python -m skyframework.demo
@@ -185,9 +187,9 @@ python -m unittest discover -s test-gpt -v
 
 ## 仓库与环境
 
-框架本身是一个独立 Git 仓库；`modules/` 被框架 `.gitignore` 完整忽略，各模块有自己的 Git 仓库。它们是独立仓库，不是 Git 子模块，不会随框架仓库一起克隆或提交。
+将单独取得的模块分别放入下表中的目录。`modules/` 整体由 Git 忽略，不随当前框架版本分发。各模块、依赖及模型的授权以相应提供方的条款为准。
 
-框架、截图和操作仓库已初始化但尚未创建提交；HLoc 和 YOLO 仓库保留原有历史、远程配置及工作区改动。复制的 HLoc 临时基准目录 `tracking-benchmark-iwlca2y4` 因权限限制未完整复制；其他原项目文件仍保留在原处。
+在 Anaconda Prompt 中运行 `setup.bat`。只有框架时，脚本创建或更新 `sky-framework` 环境，跳过缺少的模块和演示。补齐模块后可重新运行，安装采集、识别和控制环境，并运行离线演示。
 
 | 目录 | 职责 | Conda 环境 |
 | --- | --- | --- |
@@ -196,8 +198,9 @@ python -m unittest discover -s test-gpt -v
 | `modules/hloc` | HLoc 地图定位与跟踪 | `hloc-sky` |
 | `modules/yolo` | YOLO 目标识别 | `yolo-sky` |
 | `modules/control` | 录制并仿照真人鼠标轨迹，导航命令记录器 | `sky-control` |
+| `modules/desktop` | 追光桌面端（可选） | Visual Studio / .NET Framework 4.8 |
 
-每个目录都有自己的 `environment.yml`；HLoc 的环境还需按其 `docs/conda-deployment.md` 安装 GPU 和其他依赖。模块是从原项目的当前工作树复制的，原有未提交改动保留在复制后的仓库；原项目保持不变。HLoc 的地图缓存和外部源码已复制，缓存绑定的地图路径改变时可能需要重新准备；默认 COLMAP 路径仍指向原来的 `sky/COLMAP`，可用 `SKY_COLMAP_ROOT` 覆盖。
+实时功能还需按 `modules/hloc/docs/conda-deployment.md` 单独安装 HLoc 的 GPU 和其他依赖，并自行准备地图与缓存。可用 `SKY_COLMAP_ROOT` 指定 COLMAP 路径。
 
 各环境独立，一键启动器使用共享内存传递最新截图，两个模型在各自环境中常驻。实时 HLoc 输出已连接玩家位置估算，默认观测模式展示结果，按 F9 或 F11 触发镜头校准。
 
